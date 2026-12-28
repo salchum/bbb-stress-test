@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Create BBB rooms and fill them with bots, a few rooms at a time.
+
+One bot container per room. Rooms of the same step join in turns, so one
+participant enters every --interval seconds (round robin over the rooms).
+Reads BBB_URL and BBB_SECRET from .env. Ctrl-C stops all bots and ends rooms.
+
+  ./rooms.py --rooms 16 --step 2 --hold 300     # capacity ramp
+  ./rooms.py --rooms 10 --step 10 --hold 900    # all rooms at once, then hold
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_env(path):
+    with open(path) as f:
+        pairs = (l.strip().split("=", 1) for l in f if "=" in l and not l.lstrip().startswith("#"))
+        return {k.strip(): v.strip().strip("\"'") for k, v in pairs}
+
+
+def api(env, call, **params):
+    base = env["BBB_URL"].rstrip("/")
+    for suffix in ("/api", "/bigbluebutton"):
+        base = base[: -len(suffix)] if base.endswith(suffix) else base
+    query = urllib.parse.urlencode(params)
+    checksum = hashlib.sha1((call + query + env["BBB_SECRET"]).encode()).hexdigest()
+    url = f"{base}/bigbluebutton/api/{call}?{query}&checksum={checksum}"
+    with urllib.request.urlopen(url, timeout=30) as r:
+        body = r.read().decode()
+    if "<returncode>SUCCESS</returncode>" not in body:
+        raise RuntimeError(f"{call} failed: {body[:300]}")
+    return body
+
+
+def summarize(lines, expected):
+    """Count one room's report. Returns (ok, failed, finished_joining)."""
+    ready, bad, finished = set(), set(), False
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue  # half-written last line
+        event, user = e.get("event"), e.get("username")
+        if event == "client_ready":
+            ready.add(user)
+        elif event == "client_failed" or (
+            event in ("audio_connected", "webcam_started") and e.get("success") is False
+        ):
+            bad.add(user)
+        elif event == "run_clients_processed":
+            finished = True
+    ok = len(ready - bad)
+    failed = expected - ok if finished else len(bad)
+    return ok, failed, finished
+
+
+def read_report(name, expected):
+    path = os.path.join(HERE, "reports", f"{name}.jsonl")
+    if not os.path.exists(path):
+        return 0, 0, False
+    with open(path) as f:
+        return summarize(f, expected)
+
+
+def running(name):
+    out = subprocess.run(
+        ["docker", "inspect", "-f", "{{.State.Running}}", name], capture_output=True, text=True
+    )
+    return out.stdout.strip() == "true"
+
+
+def start_bot(args, name, period_ms):
+    subprocess.run(
+        ["docker", "compose", "run", "-d", "--name", name,
+         "-e", f"BBB_BOT_JOIN_PERIOD_MS={period_ms}",
+         "-e", f"BBB_BOT_REPORT_FILE={name}.jsonl",
+         "app", "./cli.js", "stress", name,
+         "-w", str(args.both), "-m", str(args.audio), "-V", str(args.video), "-l", "0",
+         "-d", "86400"],
+        cwd=HERE, check=True, stdout=subprocess.DEVNULL,
+        env={**os.environ, "DOCKER_USER": f"{os.getuid()}:{os.getgid()}"},
+    )
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--rooms", type=int, required=True, help="total rooms on this bot machine")
+    p.add_argument("--step", type=int, default=2, help="rooms added per step")
+    p.add_argument("--hold", type=int, default=300, help="seconds to hold after each step")
+    p.add_argument("--audio", type=int, default=5, help="audio-only participants per room")
+    p.add_argument("--video", type=int, default=5, help="video-only participants per room")
+    p.add_argument("--both", type=int, default=5, help="audio+video participants per room")
+    p.add_argument("--interval", type=float, default=3, help="seconds between joins")
+    p.add_argument("--max-failed", type=float, default=5, help="stop above this percent of failed bots")
+    p.add_argument("--prefix", default="load", help="room prefix, unique per bot machine")
+    args = p.parse_args()
+
+    env = load_env(os.path.join(HERE, ".env"))
+    per_room = args.audio + args.video + args.both
+    run = f"{args.prefix}-{time.strftime('%m%d-%H%M%S')}"
+    rooms = []
+    for d in ("reports", "screenshots"):
+        os.makedirs(os.path.join(HERE, d), exist_ok=True)
+
+    def totals():
+        results = [read_report(n, per_room) for n in rooms]
+        return sum(r[0] for r in results), sum(r[1] for r in results)
+
+    def log(message):
+        print(f"{time.strftime('%H:%M:%S')} {message}", flush=True)
+
+    try:
+        for first in range(0, args.rooms, args.step):
+            batch = [f"{run}-{i + 1:03d}" for i in range(first, min(first + args.step, args.rooms))]
+            period_ms = int(args.interval * len(batch) * 1000)
+            log(f"adding {len(batch)} rooms, total {len(rooms) + len(batch)} "
+                f"({(len(rooms) + len(batch)) * per_room} participants)")
+            for name in batch:
+                api(env, "create", meetingID=name, name=name, record="false",
+                    attendeePW="ap", moderatorPW="mp")
+                rooms.append(name)
+                start_bot(args, name, period_ms)
+                time.sleep(args.interval)
+
+            deadline = time.time() + per_room * max(period_ms / 1000, 120) + 180
+            while time.time() < deadline:
+                if all(read_report(n, per_room)[2] or not running(n) for n in batch):
+                    break
+                time.sleep(10)
+
+            ok, failed = totals()
+            missing = len(rooms) * per_room - ok
+            log(f"joined ok {ok}, failed {failed}, not ready {missing}")
+            if missing * 100 > args.max_failed * len(rooms) * per_room:
+                log("STOP: too many failed bots")
+                return 1
+
+            log(f"full. holding {args.hold}s. Check node and bot CPU/RAM now.")
+            time.sleep(args.hold)
+            dead = [n for n in rooms if not running(n)]
+            ok, failed = totals()
+            log(f"after hold: ok {ok}, failed {failed}, dead containers {len(dead)}")
+            if dead:
+                log("STOP: bot containers died")
+                return 1
+        log("done")
+        return 0
+    except KeyboardInterrupt:
+        log("interrupted")
+        return 130
+    finally:
+        log("cleaning up")
+        for name in rooms:
+            with open(os.path.join(HERE, "reports", f"{name}.log"), "w") as out:
+                subprocess.run(["docker", "logs", name], stdout=out, stderr=subprocess.STDOUT)
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            try:
+                api(env, "end", meetingID=name, password="mp")
+            except Exception:
+                pass  # room never started or already ended
+
+
+if __name__ == "__main__":
+    sys.exit(main())
