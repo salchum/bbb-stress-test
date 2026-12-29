@@ -5,7 +5,7 @@ import sys
 import tempfile
 
 import rooms
-from rooms import summarize
+from rooms import media_counts, summarize
 
 
 def lines(*events):
@@ -24,6 +24,21 @@ def test_summarize():
     assert summarize(done, 4) == (1, 3, True)
 
 
+def meeting_info(*attendees):
+    """getMeetingInfo reply for (userID, voice, listen_only, video) tuples."""
+    return "<response><attendees>" + "".join(
+        f"<attendee><userID>{u}</userID><hasJoinedVoice>{str(j).lower()}</hasJoinedVoice>"
+        f"<isListeningOnly>{str(l).lower()}</isListeningOnly><hasVideo>{str(v).lower()}</hasVideo></attendee>"
+        for u, j, l, v in attendees
+    ) + "</attendees></response>"
+
+
+def test_media_counts():
+    xml = meeting_info(("a", True, False, True), ("b", False, True, False),
+                       ("c", False, False, True), ("human", True, False, True))
+    assert media_counts(xml, {"a", "b", "c"}) == (2, 2)
+
+
 def test_signal_after_background_ignore():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signal.SIGINT, signal.SIG_IGN)  # like a background job
@@ -36,14 +51,21 @@ def test_signal_after_background_ignore():
         raise AssertionError(f"signal {sig} ignored")
 
 
-def run_main(*argv):
-    """Run main() with no Docker or BBB. Returns the API calls made."""
+def run_main(*argv, webcam=True, code=0):
+    """Run main() with no Docker or BBB. Returns the calls that change rooms."""
     calls = []
+
+    def api(env, call, **p):
+        if call == "getMeetingInfo":
+            return meeting_info(("bot", True, False, webcam))
+        calls.append((call, p["meetingID"]))
+
     with tempfile.TemporaryDirectory() as tmp:
         fake = dict(
             HERE=tmp,
             load_env=lambda path: {},
-            api=lambda env, call, **p: calls.append((call, p["meetingID"])),
+            api=api,
+            room_user_ids=lambda name: {"bot"},
             start_bot=lambda args, name, period_ms: None,
             read_report=lambda name, expected: (expected, 0, True),
             running=lambda name: True,
@@ -54,13 +76,19 @@ def run_main(*argv):
             vars(rooms).update(fake)
             rooms.time.sleep = lambda s: None
             rooms.subprocess.run = lambda *a, **k: None
-            sys.argv = ["rooms.py", "--rooms", "1", "--step", "1", "--hold", "0", *argv]
-            assert rooms.main() == 0
+            sys.argv = ["rooms.py", "--rooms", "1", "--step", "1", "--hold", "0",
+                        "--audio", "0", "--video", "0", "--both", "1", *argv]
+            assert rooms.main() == code
         finally:
             vars(rooms).update(real)
             rooms.time.sleep, rooms.subprocess.run, sys.argv = sleep, run, old_argv
             rooms.handle_signals()
     return calls
+
+
+def test_lost_webcam_stops_the_run():
+    run_main(webcam=False, code=1)
+    run_main("--max-failed", "100", webcam=False)
 
 
 def test_shared_room():
@@ -70,6 +98,8 @@ def test_shared_room():
 
 if __name__ == "__main__":
     test_summarize()
+    test_media_counts()
+    test_lost_webcam_stops_the_run()
     test_signal_after_background_ignore()
     test_shared_room()
     print("ok")

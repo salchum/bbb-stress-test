@@ -3,6 +3,8 @@
 
 One bot container per room. Rooms of the same step join in turns, so one
 participant enters every --interval seconds (round robin over the rooms).
+During each hold the server is asked how many of this machine's bots still have
+audio and video; more than --max-failed percent missing at the end stops the run.
 Reads BBB_URL and BBB_SECRET from .env. Ctrl-C (SIGINT) or SIGTERM stops all
 bots and ends rooms.
 
@@ -23,6 +25,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -75,6 +78,32 @@ def read_report(name, expected):
         return 0, 0, False
     with open(path) as f:
         return summarize(f, expected)
+
+
+def room_user_ids(name):
+    """userIDs of this machine's bots in one room, from its report."""
+    ids = set()
+    path = os.path.join(HERE, "reports", f"{name}.jsonl")
+    if os.path.exists(path):
+        with open(path) as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get("event") == "client_started":
+                    ids.add(e.get("userID"))
+    return ids
+
+
+def media_counts(xml, ids):
+    """(with audio, with video) among the given users in a getMeetingInfo reply."""
+    audio = video = 0
+    for a in ET.fromstring(xml).iter("attendee"):
+        if a.findtext("userID") in ids:
+            audio += "true" in (a.findtext("hasJoinedVoice"), a.findtext("isListeningOnly"))
+            video += a.findtext("hasVideo") == "true"
+    return audio, video
 
 
 def running(name):
@@ -141,6 +170,22 @@ def main():
     def log(message):
         print(f"{time.strftime('%H:%M:%S')} {message}", flush=True)
 
+    def media():
+        """Log active audio and video. Returns False when too much is missing."""
+        audio = video = 0
+        for n in rooms:
+            try:
+                a, v = media_counts(api(env, "getMeetingInfo", meetingID=n), room_user_ids(n))
+            except Exception as e:  # server busy or room gone: counts as missing
+                log(f"getMeetingInfo {n} failed: {str(e)[:100]}")
+                continue
+            audio, video = audio + a, video + v
+        want_audio = len(rooms) * (per_room - args.idle)
+        want_video = len(rooms) * (args.video + args.both)
+        log(f"media: audio {audio}/{want_audio}, video {video}/{want_video}")
+        return all((want - got) * 100 <= args.max_failed * want
+                   for got, want in ((audio, want_audio), (video, want_video)))
+
     try:
         for first in range(0, args.rooms, args.step):
             batch = [f"{run}-{i + 1:03d}" for i in range(first, min(first + args.step, args.rooms))]
@@ -168,12 +213,19 @@ def main():
                 return 1
 
             log(f"full. holding {args.hold}s. Check node and bot CPU/RAM now.")
-            time.sleep(args.hold)
+            end = time.time() + args.hold
+            healthy = media()
+            while time.time() < end:
+                time.sleep(max(0, min(30, end - time.time())))
+                healthy = media()
             dead = [n for n in rooms if not running(n)]
             ok, failed = totals()
             log(f"after hold: ok {ok}, failed {failed}, dead containers {len(dead)}")
             if dead:
                 log("STOP: bot containers died")
+                return 1
+            if not healthy:
+                log("STOP: too much audio or video lost")
                 return 1
         log("done")
         return 0
