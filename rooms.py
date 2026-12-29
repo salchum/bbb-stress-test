@@ -3,15 +3,21 @@
 
 One bot container per room. Rooms of the same step join in turns, so one
 participant enters every --interval seconds (round robin over the rooms).
-Reads BBB_URL and BBB_SECRET from .env. Ctrl-C stops all bots and ends rooms.
+Reads BBB_URL and BBB_SECRET from .env. Ctrl-C (SIGINT) or SIGTERM stops all
+bots and ends rooms.
+
+One room filled from two machines: give both the same --share, and add
+--no-end on all but one. The machine without --no-end needs the longer --hold.
 
   ./rooms.py --rooms 16 --step 2 --hold 300     # capacity ramp
   ./rooms.py --rooms 10 --step 10 --hold 900    # all rooms at once, then hold
+  ./rooms.py --rooms 4 --audio 0 --video 0 --both 0 --idle 15   # no media
 """
 import argparse
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -78,13 +84,26 @@ def running(name):
     return out.stdout.strip() == "true"
 
 
+def handle_signals(handler=signal.default_int_handler):
+    """Raise KeyboardInterrupt on SIGINT and SIGTERM, so cleanup runs.
+
+    A background job starts with SIGINT ignored, so set it explicitly.
+    """
+    signal.signal(signal.SIGINT, handler)
+    signal.signal(signal.SIGTERM, handler)
+
+
 def start_bot(args, name, period_ms):
+    # A shared room name repeats between runs: drop the previous report.
+    report = os.path.join(HERE, "reports", f"{name}.jsonl")
+    if os.path.exists(report):
+        os.remove(report)
     subprocess.run(
         ["docker", "compose", "run", "-d", "--name", name,
          "-e", f"BBB_BOT_JOIN_PERIOD_MS={period_ms}",
          "-e", f"BBB_BOT_REPORT_FILE={name}.jsonl",
          "app", "./cli.js", "stress", name,
-         "-w", str(args.both), "-m", str(args.audio), "-V", str(args.video), "-l", "0",
+         "-w", str(args.both), "-m", str(args.audio), "-V", str(args.video), "-l", "0", "-i", str(args.idle),
          "-d", "86400"],
         cwd=HERE, check=True, stdout=subprocess.DEVNULL,
         env={**os.environ, "DOCKER_USER": f"{os.getuid()}:{os.getgid()}"},
@@ -99,14 +118,18 @@ def main():
     p.add_argument("--audio", type=int, default=5, help="audio-only participants per room")
     p.add_argument("--video", type=int, default=5, help="video-only participants per room")
     p.add_argument("--both", type=int, default=5, help="audio+video participants per room")
+    p.add_argument("--idle", type=int, default=0, help="participants without audio or video per room")
     p.add_argument("--interval", type=float, default=3, help="seconds between joins")
     p.add_argument("--max-failed", type=float, default=5, help="stop above this percent of failed bots")
     p.add_argument("--prefix", default="load", help="room prefix, unique per bot machine")
+    p.add_argument("--share", help="room name base, same on every machine that fills these rooms")
+    p.add_argument("--no-end", action="store_true", help="leave the rooms open on exit (another machine ends them)")
     args = p.parse_args()
+    handle_signals()
 
     env = load_env(os.path.join(HERE, ".env"))
-    per_room = args.audio + args.video + args.both
-    run = f"{args.prefix}-{time.strftime('%m%d-%H%M%S')}"
+    per_room = args.audio + args.video + args.both + args.idle
+    run = args.share or f"{args.prefix}-{time.strftime('%m%d-%H%M%S')}"
     rooms = []
     for d in ("reports", "screenshots"):
         os.makedirs(os.path.join(HERE, d), exist_ok=True)
@@ -158,11 +181,14 @@ def main():
         log("interrupted")
         return 130
     finally:
+        handle_signals(signal.SIG_IGN)  # a second signal must not stop cleanup
         log("cleaning up")
         for name in rooms:
             with open(os.path.join(HERE, "reports", f"{name}.log"), "w") as out:
                 subprocess.run(["docker", "logs", name], stdout=out, stderr=subprocess.STDOUT)
             subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+            if args.no_end:
+                continue
             try:
                 api(env, "end", meetingID=name, password="mp")
             except Exception:
