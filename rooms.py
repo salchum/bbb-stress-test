@@ -8,8 +8,9 @@ audio and video; more than --max-failed percent missing at the end stops the run
 Reads BBB_URL and BBB_SECRET from .env. Ctrl-C (SIGINT) or SIGTERM stops all
 bots and ends rooms.
 
-One room filled from two machines: give both the same --share, and add
---no-end on all but one. The machine without --no-end needs the longer --hold.
+One room filled from several machines: give all the same --share, and add
+--no-end on all but one. The machine without --no-end owns the room: it brings
+the moderator, ends the room, and needs the longer --hold.
 
   ./rooms.py --rooms 16 --step 2 --hold 300     # capacity ramp
   ./rooms.py --rooms 10 --step 10 --hold 900    # all rooms at once, then hold
@@ -131,9 +132,11 @@ def start_bot(args, name, period_ms):
         ["docker", "compose", "run", "-d", "--name", name,
          "-e", f"BBB_BOT_JOIN_PERIOD_MS={period_ms}",
          "-e", f"BBB_BOT_REPORT_FILE={name}.jsonl",
-         "app", "./cli.js", "stress", name,
-         "-w", str(args.both), "-m", str(args.audio), "-V", str(args.video), "-l", "0", "-i", str(args.idle),
-         "-d", "86400"],
+         # A moderator sees every webcam, so a shared room gets only one.
+         *(["-e", "BBB_BOT_FIRST_CLIENT_AS_MODERATOR=false"] if args.no_end else []),
+         "app", "./cli.js", "stress", name.removesuffix(args.tag),
+         "-w", str(args.both), "-m", str(args.audio), "-V", str(args.video), "-l", str(args.listen),
+         "-i", str(args.idle), "-d", "86400"],
         cwd=HERE, check=True, stdout=subprocess.DEVNULL,
         env={**os.environ, "DOCKER_USER": f"{os.getuid()}:{os.getgid()}"},
     )
@@ -147,17 +150,19 @@ def main():
     p.add_argument("--audio", type=int, default=5, help="audio-only participants per room")
     p.add_argument("--video", type=int, default=5, help="video-only participants per room")
     p.add_argument("--both", type=int, default=5, help="audio+video participants per room")
+    p.add_argument("--listen", type=int, default=0, help="listen-only participants per room")
     p.add_argument("--idle", type=int, default=0, help="participants without audio or video per room")
     p.add_argument("--interval", type=float, default=3, help="seconds between joins")
     p.add_argument("--max-failed", type=float, default=5, help="stop above this percent of failed bots")
     p.add_argument("--prefix", default="load", help="room prefix, unique per bot machine")
     p.add_argument("--share", help="room name base, same on every machine that fills these rooms")
-    p.add_argument("--no-end", action="store_true", help="leave the rooms open on exit (another machine ends them)")
+    p.add_argument("--tag", default="", help="container name suffix, to fill one shared room twice from this machine")
+    p.add_argument("--no-end", action="store_true", help="another machine owns the rooms: bring no moderator, leave them open on exit")
     args = p.parse_args()
     handle_signals()
 
     env = load_env(os.path.join(HERE, ".env"))
-    per_room = args.audio + args.video + args.both + args.idle
+    per_room = args.audio + args.video + args.both + args.listen + args.idle
     run = args.share or f"{args.prefix}-{time.strftime('%m%d-%H%M%S')}"
     rooms = []
     for d in ("reports", "screenshots"):
@@ -175,7 +180,7 @@ def main():
         audio = video = 0
         for n in rooms:
             try:
-                a, v = media_counts(api(env, "getMeetingInfo", meetingID=n), room_user_ids(n))
+                a, v = media_counts(api(env, "getMeetingInfo", meetingID=n.removesuffix(args.tag)), room_user_ids(n))
             except Exception as e:  # server busy or room gone: counts as missing
                 log(f"getMeetingInfo {n} failed: {str(e)[:100]}")
                 continue
@@ -188,12 +193,13 @@ def main():
 
     try:
         for first in range(0, args.rooms, args.step):
-            batch = [f"{run}-{i + 1:03d}" for i in range(first, min(first + args.step, args.rooms))]
+            batch = [f"{run}-{i + 1:03d}{args.tag}" for i in range(first, min(first + args.step, args.rooms))]
             period_ms = int(args.interval * len(batch) * 1000)
             log(f"adding {len(batch)} rooms, total {len(rooms) + len(batch)} "
                 f"({(len(rooms) + len(batch)) * per_room} participants)")
             for name in batch:
-                api(env, "create", meetingID=name, name=name, record="false",
+                meeting = name.removesuffix(args.tag)
+                api(env, "create", meetingID=meeting, name=meeting, record="false",
                     attendeePW="ap", moderatorPW="mp")
                 rooms.append(name)
                 start_bot(args, name, period_ms)
@@ -242,7 +248,7 @@ def main():
             if args.no_end:
                 continue
             try:
-                api(env, "end", meetingID=name, password="mp")
+                api(env, "end", meetingID=name.removesuffix(args.tag), password="mp")
             except Exception:
                 pass  # room never started or already ended
 

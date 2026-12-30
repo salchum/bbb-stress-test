@@ -4,6 +4,7 @@ import signal
 import sys
 import tempfile
 
+import groups
 import rooms
 from rooms import media_counts, summarize
 
@@ -94,9 +95,25 @@ def test_lost_webcam_stops_the_run():
 def test_shared_room():
     assert run_main("--share", "t3") == [("create", "t3-001"), ("end", "t3-001")]
     assert run_main("--share", "t3", "--no-end") == [("create", "t3-001")]
+    assert run_main("--share", "t3", "--tag=-b1") == [("create", "t3-001"), ("end", "t3-001")]
+
+
+def test_groups():
+    machines, room_ids = range(1, 11), range(1, 6)
+    for active in groups.LEVELS:
+        for room in room_ids:
+            placed = [groups.role(bot, room, active) for bot in machines]
+            assert sum(kind == "both" for kind, _ in placed) * groups.SIZE == active / 2
+            assert [kind for kind, owner in placed if owner] == ["both"]
+        # No machine carries more than 15 webcams.
+        assert all(sum(groups.role(bot, room, active)[0] == "both" for room in room_ids) in (2, 3) for bot in machines)
+    for low, high in ((40, 50), (50, 60)):
+        for room in room_ids:
+            assert sum(groups.role(bot, room, low) != groups.role(bot, room, high) for bot in machines) == 1
 
 
 if __name__ == "__main__":
+    test_groups()
     test_summarize()
     test_media_counts()
     test_lost_webcam_stops_the_run()

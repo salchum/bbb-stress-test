@@ -8,3 +8,7 @@ node_modules/
 *.log
 screenshots/*
 reports/*
+
+# Generated
+webcam-640.y4m
+__pycache__/

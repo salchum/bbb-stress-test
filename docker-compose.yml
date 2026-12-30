@@ -27,7 +27,7 @@ services:
 
     volumes:
       - ./audio.wav:/app/audio.wav:ro
-      - ./webcam.y4m:/app/webcam.y4m:ro
+      - ${WEBCAM_FILE:-./webcam.y4m}:/app/webcam.y4m:ro
       - ./screenshots:/app/screenshots
       - ./reports:/app/reports
 
